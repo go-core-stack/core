@@ -991,6 +991,26 @@ func (c *mongoClient) streamOpenError(err error) error {
 // second.
 const defaultMaxAwaitTime = 10 * time.Second
 
+// defaults for how fast the driver notices a lost primary, applied by
+// NewMongoClient unless the URI sets them (connectTimeoutMS,
+// heartbeatFrequencyMS). The driver's own defaults, 30 s and 10 s, slow
+// the resume of every change stream after a failover.
+const (
+	defaultConnectTimeout    = 5 * time.Second
+	defaultHeartbeatInterval = 2 * time.Second
+)
+
+// applyClientDefaults sets the failover-detection defaults on options the
+// URI was applied to, leaving any value the URI set as it is
+func applyClientDefaults(opts *options.ClientOptions) {
+	if opts.ConnectTimeout == nil {
+		opts.SetConnectTimeout(defaultConnectTimeout)
+	}
+	if opts.HeartbeatInterval == nil {
+		opts.SetHeartbeatInterval(defaultHeartbeatInterval)
+	}
+}
+
 type MongoConfig struct {
 	Host     string
 	Port     string
@@ -1050,6 +1070,8 @@ func NewMongoClient(conf *MongoConfig) (StoreClient, error) {
 	}
 	clientOptions := options.Client()
 	clientOptions.ApplyURI(uri)
+	// faster failover detection, unless the operator's URI says otherwise
+	applyClientDefaults(clientOptions)
 
 	maxAwaitTime := conf.MaxAwaitTime
 	if maxAwaitTime <= 0 {

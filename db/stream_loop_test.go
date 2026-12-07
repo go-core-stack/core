@@ -121,7 +121,7 @@ func newHarness(t *testing.T, results ...openResult) *loopHarness {
 	}
 	// no jitter: wait the full bound
 	h.loop.jitter = func(n int64) int64 { return n - 1 }
-	h.loop.onResync = func(ctx context.Context) error { h.resyncs++; return nil }
+	h.loop.onResync = func(ctx context.Context, _ StreamHealth) error { h.resyncs++; return nil }
 	return h
 }
 
@@ -239,7 +239,7 @@ func TestWatchLoopFailedResyncReopensAndRetries(t *testing.T) {
 	)
 	readErr := base.New("read failed")
 	calls := 0
-	h.loop.onResync = func(ctx context.Context) error {
+	h.loop.onResync = func(ctx context.Context, _ StreamHealth) error {
 		calls++
 		if calls == 1 {
 			return readErr
@@ -287,6 +287,77 @@ func TestWatchLoopFailedResyncReopensAndRetries(t *testing.T) {
 	}
 }
 
+// The resync hook receives the stream's health as of the loss: LastEvent
+// is when the last event before the gap was delivered, and a hook that
+// failed gets the same snapshot when it runs again, though time moved on
+func TestWatchLoopResyncReceivesHealthAtLoss(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	after := &fakeStream{events: []fakeEvent{{op: "insert", token: "n1"}}}
+	h := newHarness(t,
+		openResult{stream: &fakeStream{events: []fakeEvent{{op: "insert", token: "t1"}}, err: errHistory}},
+		openResult{stream: &fakeStream{}},
+		openResult{stream: after},
+	)
+	delivered := h.clock
+	var got []StreamHealth
+	h.loop.onResync = func(ctx context.Context, lost StreamHealth) error {
+		got = append(got, lost)
+		if len(got) == 1 {
+			return base.New("read failed")
+		}
+		return nil
+	}
+	after.onEnd = cancel
+	if err := h.loop.run(ctx); err != nil {
+		t.Fatalf("run returned %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("hook calls = %d, want 2", len(got))
+	}
+	if !h.clock.After(delivered) {
+		t.Fatalf("clock did not move between the loss and the hook runs")
+	}
+	for i, lost := range got {
+		if !lost.LastEvent.Equal(delivered) {
+			t.Errorf("call %d: lost.LastEvent = %v, want the last delivered event at %v", i+1, lost.LastEvent, delivered)
+		}
+		if lost.Resyncs != 0 {
+			t.Errorf("call %d: lost.Resyncs = %d, want 0 (the snapshot is from before any resync)", i+1, lost.Resyncs)
+		}
+		var ce mongo.CommandError
+		if !base.As(lost.LastErr, &ce) || ce.Code != codeChangeStreamHistoryLost {
+			t.Errorf("call %d: lost.LastErr = %v, want the history-lost error that lost continuity", i+1, lost.LastErr)
+		}
+		if lost.State != StreamResyncing {
+			t.Errorf("call %d: lost.State = %v, want %v", i+1, lost.State, StreamResyncing)
+		}
+	}
+	if h.loop.Health().LastEvent.Equal(delivered) {
+		t.Errorf("live LastEvent was not advanced by the event after the resync")
+	}
+}
+
+// A loss before any event was delivered gives the hook a zero LastEvent
+func TestWatchLoopResyncHealthWithoutEvents(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	after := &fakeStream{events: []fakeEvent{{op: "insert", token: "n1"}}}
+	h := newHarness(t,
+		openResult{stream: &fakeStream{err: errHistory}},
+		openResult{stream: after},
+	)
+	var lost *StreamHealth
+	h.loop.onResync = func(ctx context.Context, l StreamHealth) error { lost = &l; return nil }
+	after.onEnd = cancel
+	if err := h.loop.run(ctx); err != nil {
+		t.Fatalf("run returned %v", err)
+	}
+	if lost == nil || !lost.LastEvent.IsZero() {
+		t.Fatalf("lost = %+v, want a call with a zero LastEvent", lost)
+	}
+}
+
 // A resync hook that keeps failing past the resume budget reports the
 // stream failed, keeps retrying and never makes it terminal
 func TestWatchLoopResyncFailingPastBudgetFailsAndRetries(t *testing.T) {
@@ -305,7 +376,7 @@ func TestWatchLoopResyncFailingPastBudgetFailsAndRetries(t *testing.T) {
 		return sleep(c, d)
 	}
 	calls := 0
-	h.loop.onResync = func(ctx context.Context) error {
+	h.loop.onResync = func(ctx context.Context, _ StreamHealth) error {
 		calls++
 		if calls == 12 {
 			cancel()

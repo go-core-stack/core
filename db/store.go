@@ -71,7 +71,7 @@ type WatchCallbackfn func(op string, key any)
 type WatchOption func(*watchConfig)
 
 type watchConfig struct {
-	onResync func(ctx context.Context) error
+	onResync func(ctx context.Context, lost StreamHealth) error
 	onFailed func(h StreamHealth)
 }
 
@@ -88,6 +88,22 @@ type watchConfig struct {
 // Without it, a loss of continuity is terminal: the watch panics, or runs
 // the WithOnWatchFailed hook when one is registered.
 func WithResync(fn func(ctx context.Context) error) WatchOption {
+	return func(c *watchConfig) {
+		c.onResync = func(ctx context.Context, _ StreamHealth) error { return fn(ctx) }
+	}
+}
+
+// WithResyncHealth is WithResync for a hook that needs to know what was
+// lost: fn also receives the watch's StreamHealth as it was when
+// continuity was first lost, before the reopen. lost.LastEvent is when the
+// last event before the gap was delivered (zero when none was), so it
+// bounds the start of the gap; the gap ends at the reopen, just before fn
+// runs. lost.LastErr is the error that lost continuity and lost.State is
+// StreamResyncing. When fn fails and runs again, it receives the same
+// snapshot, since the gap still starts at the first loss. The rules of WithResync apply:
+// fn must reload, not only log, and returns the error of a failed reload.
+// Registering both options keeps the one given last.
+func WithResyncHealth(fn func(ctx context.Context, lost StreamHealth) error) WatchOption {
 	return func(c *watchConfig) { c.onResync = fn }
 }
 
