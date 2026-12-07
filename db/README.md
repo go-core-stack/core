@@ -33,7 +33,7 @@ type StoreCollection interface {
     Count(ctx context.Context, filter any) (int64, error)
     DeleteOne(ctx context.Context, key any) error
     DeleteMany(ctx context.Context, filter any) (int64, error)
-    Watch(ctx context.Context, filter any, cb WatchCallbackfn) error
+    Watch(ctx context.Context, filter any, cb WatchCallbackfn, opts ...WatchOption) error
     EnsureIndexes(ctx context.Context, indexes []IndexDefinition) error
     startEventLogger(ctx context.Context, eventType reflect.Type, timestamp *bson.Timestamp) error
 }
@@ -43,7 +43,7 @@ type StoreCollection interface {
 - **Type-safe operations** through reflection-based key type registration
 - **Context-aware** operations for cancellation and timeout support
 - **Change monitoring** via `Watch()` with callback notifications
-  - A watch ends quietly when its context is cancelled or its client is closed (`Close()` or `Disconnect()`). Closing cancels the client's watches before it disconnects; it does not wait for a callback in progress, whose calls on the client then fail. Once the client is closing, any end of a stream is quiet; otherwise any end other than the caller's cancellation panics. `Watch()` on a closed client returns `FailedPrecondition`, and closing a client again returns nil.
+  - A watch ends quietly when its context is cancelled or its client is closed (`Close()` or `Disconnect()`). Closing cancels the client's watches before it disconnects; it does not wait for a callback in progress, whose calls on the client then fail. Once the client is closing, any end of a stream is quiet. Otherwise a stream that stops is resumed from its resume token, or resynced through `WithResync` when it cannot be, and reports its state through `Watches()` and `WatchesReady()`. A watch that will not recover by itself (a fatal error, or a loss of continuity with no `WithResync`) is terminal: it panics, naming its collection, unless `WithOnWatchFailed` is registered; `WatchesLive()` names terminal watches. See [docs/change-streams.md](../docs/change-streams.md). `Watch()` on a closed client returns `FailedPrecondition`, and closing a client again returns nil.
   - A collection's `Lifetime()` (`ClientLifetime`) returns a context that ends when its client is closed, before it disconnects. A table's reconciler runs under it, so it ends with the client too.
 - **Bulk operations** with `FindMany()` and `DeleteMany()`
 - **Conditional updates** with `UpdateOneWithSpec()`: `$set`, `$inc` and `$unset` on one document, applied only if it matches `spec.Match`, reporting whether it matched. No updated document is returned.
@@ -211,7 +211,7 @@ The `Watch()` implementation:
 - Automatic cleanup on context cancellation
 - Kills its cursor on the server when it ends, by its context or by the client closing. The driver gives up a cursor whose read is cancelled without telling the server, and the server does not time out a change stream's cursor, which runs under a session, unless `enableTimeoutOfInactiveSessionCursors` is set: it keeps it until the session expires, by default 30 minutes after it was last used, which a client that keeps using that pooled session postpones. When the driver resumes a stream on a new cursor, that cursor is known as soon as the resume returns; a stream ended during the resume leaves it on the server. The kill is sent to the primary, so it misses a cursor on another server: after a change of primary, or behind several mongos routers.
 - Type-safe key extraction and marshaling
-- Panics on unexpected errors (not context cancellation)
+- Resumes or resyncs a stream by the class of error that ended it, and panics only when it will not recover by itself and no `WithOnWatchFailed` is registered; see [docs/change-streams.md](../docs/change-streams.md)
 - Holds each read open for up to `MaxAwaitTime` (10 s by default) while nothing changes. A change is delivered as soon as it is made; the wait only sets how often an idle stream asks the primary again, which is once a second at the server's own default. A client operation timeout (`timeoutMS`) must be longer than `MaxAwaitTime`, or `NewMongoClient` returns `InvalidArgument`. The timeout applies to each read, so it does not end a stream that stays idle for longer.
 
 **Event Logging:**

@@ -67,6 +67,42 @@ type UpdateSpec struct {
 // WatchCallbackfn responsible for
 type WatchCallbackfn func(op string, key any)
 
+// WatchOption configures a Watch
+type WatchOption func(*watchConfig)
+
+type watchConfig struct {
+	onResync func(ctx context.Context) error
+	onFailed func(h StreamHealth)
+}
+
+// WithResync registers fn to run when the watch lost continuity (the
+// resume token is no longer in the oplog, or the stream was invalidated)
+// and was reopened from now, so the caller can reload what it may have
+// missed; changes made while fn runs are delivered after it returns. fn
+// must reload, not only log: the events between the loss and the reopen
+// are not delivered. When fn returns an error, the reload did not happen:
+// the watch stays resyncing (not ready), closes the stream, reopens it from
+// now with backoff and runs fn again, until fn returns nil or ctx ends; past
+// the resume budget it reports failed while it keeps trying. fn should
+// return the error of a failed read rather than log it and return nil.
+// Without it, a loss of continuity is terminal: the watch panics, or runs
+// the WithOnWatchFailed hook when one is registered.
+func WithResync(fn func(ctx context.Context) error) WatchOption {
+	return func(c *watchConfig) { c.onResync = fn }
+}
+
+// WithOnWatchFailed registers fn to run once when the watch reaches a
+// state it will not recover from by itself (see StreamHealth.Terminal):
+// it stopped on an error resuming cannot fix, or it lost continuity with
+// no resync registered. fn runs on the watch's goroutine and must not
+// block; it is the place to alert, or to stop or restart the component
+// that relies on the watch. Without it, a terminal watch panics, naming
+// its collection, so the process restarts rather than run on with events
+// missing.
+func WithOnWatchFailed(fn func(h StreamHealth)) WatchOption {
+	return func(c *watchConfig) { c.onFailed = fn }
+}
+
 // interface definition for a collection in store
 type StoreCollection interface {
 	// Set KeyType for the collection, this is not mandatory
@@ -116,7 +152,7 @@ type StoreCollection interface {
 	// allow provisiong for a filter to be passed on, where the callback
 	// function to receive only conditional notifications of the events
 	// listener is interested about
-	Watch(ctx context.Context, filter any, cb WatchCallbackfn) error
+	Watch(ctx context.Context, filter any, cb WatchCallbackfn, opts ...WatchOption) error
 
 	// Aggregate runs a MongoDB aggregation pipeline against the collection
 	// and decodes all result documents into the provided result pointer
@@ -127,7 +163,7 @@ type StoreCollection interface {
 	// don't already exist. This operation is idempotent.
 	EnsureIndexes(ctx context.Context, indexes []IndexDefinition) error
 
-	startEventLogger(ctx context.Context, eventType reflect.Type, timestamp *bson.Timestamp) error
+	startEventLogger(ctx context.Context, eventType reflect.Type, timestamp *bson.Timestamp, opts ...WatchOption) error
 }
 
 // ClientLifetime is implemented by a collection whose client can be

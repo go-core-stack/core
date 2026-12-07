@@ -285,10 +285,13 @@ func (t *CachedTable[K, E]) InitializeWithConfig(col db.StoreCollection, opts ..
 		if started {
 			return
 		}
+		// the watch ends first: a resync holds stopMu.RLock while it
+		// retries until its context ends, so taking the lock before
+		// cancelling would wait on it forever
+		endWatch()
 		stopMu.Lock()
 		stopped = true
 		stopMu.Unlock()
-		endWatch()
 		t.col = nil
 		t.cache = map[K]*E{}
 		t.loadTouched = nil
@@ -307,7 +310,14 @@ func (t *CachedTable[K, E]) InitializeWithConfig(col db.StoreCollection, opts ..
 		if !stopped {
 			t.callback(op, wKey)
 		}
-	})
+	}, db.WithResync(func(ctx context.Context) error {
+		stopMu.RLock()
+		defer stopMu.RUnlock()
+		if stopped {
+			return nil
+		}
+		return t.resync(ctx)
+	}))
 	if err != nil {
 		return err
 	}

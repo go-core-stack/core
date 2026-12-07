@@ -121,8 +121,31 @@ func (t *LockTable[K]) TryAcquire(ctx context.Context, key *K) (Lock, error) {
 	}, nil
 }
 
-// LocateLockTable
-func LocateLockTable[K any](store db.Store, name string) (*LockTable[K], error) {
+// LockTableOption configures a lock table when it is first located
+type LockTableOption func(*lockTableConfig)
+
+type lockTableConfig struct {
+	gapResync bool
+}
+
+// WithLockGapResync makes the lock table survive a loss of continuity of its
+// change streams (on its locks, and on owner deletions) by scanning for
+// orphaned locks again, instead of ending the process. A lock release
+// missed in the gap is not notified to waiting reconcilers, so a waiter
+// stays idle until something else triggers it: a caller that opts in must
+// have its controllers requeue after a while (or be triggered by their
+// domain table), and in the acquire-and-hold pattern must set a requeue,
+// since a quiet key whose lock was released in the gap is otherwise never
+// taken over. Without it, a gap is terminal and the watch panics, so the
+// process restarts and re-lists every lock.
+func WithLockGapResync() LockTableOption {
+	return func(c *lockTableConfig) { c.gapResync = true }
+}
+
+// LocateLockTable returns the lock table of the given name, creating it the
+// first time. Options apply only when the table is created; a later locate
+// returns the same table whatever options it passes.
+func LocateLockTable[K any](store db.Store, name string, opts ...LockTableOption) (*LockTable[K], error) {
 	muLockTables.Lock()
 	defer muLockTables.Unlock()
 
@@ -134,6 +157,10 @@ func LocateLockTable[K any](store db.Store, name string) (*LockTable[K], error) 
 			return nil, errors.Wrap(errors.InvalidArgument, "Mandatory! owner table infra not initialized")
 		}
 
+		var cfg lockTableConfig
+		for _, opt := range opts {
+			opt(&cfg)
+		}
 		ctx, cancelFn := context.WithCancel(ownerTable.ctx)
 
 		// no existing table found, allocate a new one
@@ -144,10 +171,11 @@ func LocateLockTable[K any](store db.Store, name string) (*LockTable[K], error) 
 			ctx:      ctx,
 			cancelFn: cancelFn,
 			owned: &ownedEntries{
-				col:    col,
-				ctx:    ctx,
-				kind:   "locks",
-				prefix: "lock-table",
+				col:         col,
+				ctx:         ctx,
+				kind:        "locks",
+				prefix:      "lock-table",
+				noGapResync: !cfg.gapResync,
 			},
 		}
 
@@ -180,7 +208,7 @@ func LocateLockTable[K any](store db.Store, name string) (*LockTable[K], error) 
 
 		// register to watch for locks, this is relevant for external
 		// notification and cleanup as part of handling of release of owners
-		err = table.col.Watch(ctx, nil, table.Callback)
+		err = table.col.Watch(ctx, nil, table.Callback, table.owned.watchOptions()...)
 		if err != nil {
 			cancelFn()
 			return nil, err
@@ -191,7 +219,7 @@ func LocateLockTable[K any](store db.Store, name string) (*LockTable[K], error) 
 		// and its owner entry was already aged out before we started
 		// watching change streams — no change event will fire for
 		// those stale locks, so we must clean them up eagerly.
-		table.owned.cleanupOrphans()
+		_ = table.owned.cleanupOrphans(context.Background())
 
 		lockTables[lockTableKey{store.Name(), name}] = table
 	} else {

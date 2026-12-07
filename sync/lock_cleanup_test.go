@@ -201,3 +201,27 @@ func Test_LockWrittenByAbsentOwnerIsDeleted(t *testing.T) {
 	insertLockAs(t, tbl.col, "gone-owner-"+uuid.NewString(), key)
 	waitLockGone(t, tbl.col, key)
 }
+
+// A lock table resyncs on a gap only when opted in with WithLockGapResync;
+// without it, its watches register no resync, so a gap is terminal
+func Test_LockGapResyncIsOptIn(t *testing.T) {
+	s := lockCleanupStore(t)
+	plain, err := LocateLockTable[lockKey](s, "lock-gap-"+uuid.NewString())
+	if err != nil {
+		t.Fatalf("failed to locate lock table: %s", err)
+	}
+	if n := len(plain.owned.watchOptions()); n != 0 {
+		t.Errorf("watch options without WithLockGapResync = %d, want 0", n)
+	}
+	opted, err := LocateLockTable[lockKey](s, "lock-gap-"+uuid.NewString(), WithLockGapResync())
+	if err != nil {
+		t.Fatalf("failed to locate lock table: %s", err)
+	}
+	if n := len(opted.owned.watchOptions()); n != 1 {
+		t.Errorf("watch options with WithLockGapResync = %d, want 1 (WithResync)", n)
+	}
+	// ephemeral and provider tables keep resyncing by default
+	if n := len((&ownedEntries{}).watchOptions()); n != 1 {
+		t.Errorf("default owned-table watch options = %d, want 1", n)
+	}
+}

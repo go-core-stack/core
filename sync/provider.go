@@ -66,6 +66,9 @@ type ProviderTable struct {
 
 	// observer table
 	oTbl *observerTable
+
+	// owner cleanup for the providers in col
+	owned *ownedEntries
 }
 
 // Provider Table callback function, currently meant for
@@ -136,6 +139,31 @@ func (t *ProviderTable) handleOwnerRelease(op string, wKey any) {
 	if err != nil && !errors.IsNotFound(err) {
 		log.Panicf("failed to perform delete of providers for owner %s, got error: %s", key.Name, err)
 	}
+}
+
+// resync rebuilds the observer table from the providers stored now, after the
+// provider watch lost continuity: a provider created in the gap is inserted,
+// one deleted in the gap is removed, and one whose owner is gone is deleted.
+// Controllers are notified only for what changed.
+func (t *ProviderTable) resync(ctx context.Context) error {
+	log.Printf("provider-table: change stream lost continuity, reloading providers")
+	list := []listKeyEntry{}
+	if err := t.col.FindMany(ctx, nil, &list); err != nil {
+		// returned, so the watch reopens and runs the reload again
+		log.Printf("provider-table: failed to reload providers after a loss of continuity: %s", err)
+		return err
+	}
+	present := map[any]struct{}{}
+	for _, entry := range list {
+		present[entry.Key.ExtKey] = struct{}{}
+		t.Callback("insert", entry.Key)
+	}
+	for _, extKey := range t.oTbl.getProviderList() {
+		if _, ok := present[extKey]; !ok {
+			t.oTbl.deleteProvider(extKey)
+		}
+	}
+	return nil
 }
 
 // Allow a reconciler controller to register and get notified for availability
@@ -214,6 +242,12 @@ func LocateProviderTableWithName(store db.Store, name string) (*ProviderTable, e
 			providers: make(map[any]struct{}),
 		},
 	}
+	table.owned = &ownedEntries{
+		col:    col,
+		ctx:    ctx,
+		kind:   "providers",
+		prefix: "provider-table",
+	}
 
 	err := table.oTbl.Initialize(ctx, table.oTbl)
 	if err != nil {
@@ -232,7 +266,7 @@ func LocateProviderTableWithName(store db.Store, name string) (*ProviderTable, e
 	}
 
 	// watch only for delete notification of lock owner
-	err = ownerTable.col.Watch(ctx, matchDeleteStage, table.handleOwnerRelease)
+	err = ownerTable.col.Watch(ctx, matchDeleteStage, table.handleOwnerRelease, table.owned.watchOptions()...)
 	if err != nil {
 		cancelFn()
 		return nil, err
@@ -246,7 +280,7 @@ func LocateProviderTableWithName(store db.Store, name string) (*ProviderTable, e
 
 	// register to watch for locks, this is relevant for external
 	// notification and cleanup as part of handling of release of owners
-	err = table.col.Watch(ctx, nil, table.Callback)
+	err = table.col.Watch(ctx, nil, table.Callback, db.WithResync(table.resync))
 	if err != nil {
 		cancelFn()
 		return nil, err
