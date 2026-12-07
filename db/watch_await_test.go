@@ -156,9 +156,12 @@ func Test_StreamEndsDuringAwait(t *testing.T) {
 		t.Fatalf("failed to start watch: %s", err)
 	}
 	awaitedRead(t, client, "test", "watch-await-end")
+	// this test's own loop is seen, so the wait for 0 below cannot pass
+	// on a loop that never started
+	waitStreamLoops(t, before, 1)
 	start := time.Now()
 	cancel()
-	waitStreamLoops(t, before)
+	waitStreamLoops(t, before, 0)
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Errorf("cancelled watch ended after %s", elapsed)
 	}
@@ -173,14 +176,15 @@ func Test_StreamEndsDuringAwait(t *testing.T) {
 		t.Fatalf("failed to start watch: %s", err)
 	}
 	awaitedRead(t, client, "test", "watch-await-close")
+	waitStreamLoops(t, before, 1)
 	start = time.Now()
 	if err := client.(io.Closer).Close(); err != nil {
 		t.Fatalf("close failed: %s", err)
 	}
+	waitStreamLoops(t, before, 0)
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Errorf("close took %s", elapsed)
+		t.Errorf("closed watch ended after %s", elapsed)
 	}
-	waitStreamLoops(t, before)
 }
 
 // A client whose operation timeout is not longer than the change stream

@@ -36,9 +36,12 @@ func newWatchTestClient(t *testing.T) StoreClient {
 	return client
 }
 
-// streamLoops counts the goroutines currently running a change stream
-// loop of this package, recognised by their function in the stack.
-func streamLoops() int {
+// streamLoops returns the ids of the goroutines currently running a change
+// stream loop of this package, recognised by their function in the stack.
+// A test takes it before starting its own loops and waits on the loops not
+// in it, so a loop of an earlier test that ends meanwhile does not count:
+// goroutine ids are not reused.
+func streamLoops() map[string]struct{} {
 	buf := make([]byte, 1<<20)
 	for {
 		n := runtime.Stack(buf, true)
@@ -48,28 +51,59 @@ func streamLoops() int {
 		}
 		buf = make([]byte, 2*len(buf))
 	}
-	count := 0
-	for _, g := range bytes.Split(buf, []byte("\n\n")) {
+	return streamLoopsIn(buf)
+}
+
+// streamLoopsIn returns the ids of the stream loop goroutines in a dump of
+// every goroutine's stack, as runtime.Stack writes it
+func streamLoopsIn(dump []byte) map[string]struct{} {
+	ids := map[string]struct{}{}
+	for _, g := range bytes.Split(dump, []byte("\n\n")) {
 		s := string(g)
-		if strings.Contains(s, "db.(*mongoCollection).Watch.func") ||
-			strings.Contains(s, "db.(*mongoCollection).startEventLogger.func") {
+		if !strings.Contains(s, "db.(*mongoCollection).Watch.func") &&
+			!strings.Contains(s, "db.(*mongoCollection).startEventLogger.func") {
+			continue
+		}
+		if id, ok := goroutineID(g); ok {
+			ids[id] = struct{}{}
+		}
+	}
+	return ids
+}
+
+// goroutineID returns the id in the header line of one goroutine's stack,
+// "goroutine <id> [<state>...]:", as runtime.Stack writes it
+func goroutineID(stack []byte) (string, bool) {
+	fields := strings.Fields(strings.TrimSpace(string(stack)))
+	if len(fields) >= 3 && fields[0] == "goroutine" && strings.HasPrefix(fields[2], "[") {
+		return fields[1], true
+	}
+	return "", false
+}
+
+// newStreamLoops counts the stream loops in now that are not in before
+func newStreamLoops(before, now map[string]struct{}) int {
+	count := 0
+	for id := range now {
+		if _, ok := before[id]; !ok {
 			count++
 		}
 	}
 	return count
 }
 
-// waitStreamLoops waits until exactly want stream loops are running.
-func waitStreamLoops(t *testing.T, want int) {
+// waitStreamLoops waits until exactly want stream loops are running that
+// were not running when before was taken.
+func waitStreamLoops(t *testing.T, before map[string]struct{}, want int) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		got := streamLoops()
+		got := newStreamLoops(before, streamLoops())
 		if got == want {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("expected %d change stream loops, found %d", want, got)
+			t.Fatalf("expected %d change stream loops started by this test, found %d", want, got)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -136,14 +170,14 @@ func Test_CloseEndsWatches(t *testing.T) {
 	if err := col.startEventLogger(context.Background(), reflect.TypeOf(watchCloseEvent{}), nil); err != nil {
 		t.Fatalf("failed to start event logger: %s", err)
 	}
-	waitStreamLoops(t, before+3)
+	waitStreamLoops(t, before, 3)
 
 	if err := client.(io.Closer).Close(); err != nil {
 		t.Fatalf("close failed: %s", err)
 	}
 
 	// the loops end, and none of them panics
-	waitStreamLoops(t, before)
+	waitStreamLoops(t, before, 0)
 	// give a late panic the chance to surface before the test passes
 	time.Sleep(500 * time.Millisecond)
 }
@@ -165,7 +199,7 @@ func Test_WatchAfterClose(t *testing.T) {
 	if !errors.IsFailedPrecondition(err) {
 		t.Errorf("expected FailedPrecondition from event logger after Close, got %v", err)
 	}
-	waitStreamLoops(t, before)
+	waitStreamLoops(t, before, 0)
 }
 
 func Test_CloseTwice(t *testing.T) {
@@ -257,7 +291,7 @@ func Test_DeadlineEndsWatchQuietly(t *testing.T) {
 	if err := col.Watch(ctx, nil, func(string, any) {}); err != nil {
 		t.Fatalf("failed to start watch: %s", err)
 	}
-	waitStreamLoops(t, before)
+	waitStreamLoops(t, before, 0)
 }
 
 // A change whose key cannot be decoded is skipped and treated as a loss of
