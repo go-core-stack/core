@@ -15,13 +15,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/go-core-stack/core/errors"
 )
 
 func TestCertificateAuthorityProviderSignAndValidate(t *testing.T) {
 	_, _, rootCertPEM, rootKeyPEM := createRootCA(t, time.Now().Add(6*time.Hour))
 
-	providerName := "provider-" + t.Name()
+	// providers stay registered for the life of the process, so each run
+	// initializes its own name (go test -count=N)
+	providerName := "provider-" + t.Name() + "-" + uuid.NewString()
 	caProvider, err := InitializeCertificateAuthority(providerName, rootCertPEM, rootKeyPEM)
 	if err != nil {
 		t.Fatalf("initialize provider: %v", err)

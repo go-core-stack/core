@@ -455,14 +455,24 @@ func waitUnlicensed(t *testing.T, tbl *SettingsTable, want bool) {
 	}
 }
 
+// settingsTableLocatedByTest records that Test_LocateSettingsTable has
+// located the package's table in this process. The table stays located
+// for the life of the process, so a later run (go test -count=N) cannot
+// see it unlocated. A plain bool is enough while this is the only test
+// that locates the table and it does not run in parallel.
+var settingsTableLocatedByTest bool
+
 func Test_LocateSettingsTable(t *testing.T) {
-	if _, err := GetSettingsTable(); !errors.IsNotFound(err) {
+	if settingsTableLocatedByTest {
+		t.Log("an earlier run in this process located the table; not checking GetSettingsTable before Locate")
+	} else if _, err := GetSettingsTable(); !errors.IsNotFound(err) {
 		t.Fatalf("GetSettingsTable before Locate: err %v, want NotFound", err)
 	}
 	first, err := LocateSettingsTable(testClient())
 	if err != nil {
 		t.Fatal(err)
 	}
+	settingsTableLocatedByTest = true
 	second, err := LocateSettingsTable(testClient())
 	if err != nil {
 		t.Fatal(err)
