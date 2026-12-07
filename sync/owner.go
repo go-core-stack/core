@@ -66,7 +66,12 @@ func (t *ownerTableType) DeleteCallback(op string, wKey interface{}) {
 // missed, so read the entry back and act as DeleteCallback would have
 func (t *ownerTableType) ResyncCallback(ctx context.Context) error {
 	log.Printf("owner-table resync hook ran")
-	err := t.col.FindOne(ctx, t.key, &ownerData{})
+	// bounded, so a server that stopped answering fails the read and the
+	// watch reads again; a read that timed out is not NotFound, so it is
+	// not taken for the entry being lost
+	readCtx, cancel := withResyncDeadline(ctx)
+	err := t.col.FindOne(readCtx, t.key, &ownerData{})
+	cancel()
 	if ownerEntryLost(err) {
 		log.Panicf("OwnerTable: self %s was deleted while the delete watch lost continuity", t.key.Name)
 	}

@@ -5,6 +5,8 @@ package sync
 
 import (
 	"context"
+	stderrors "errors"
+	"fmt"
 	"log"
 	"reflect"
 	"time"
@@ -77,15 +79,57 @@ type ProviderTable struct {
 // eventually we will handle observers also as part of this
 func (t *ProviderTable) Callback(op string, wKey interface{}) {
 	key := wKey.(*providerKey)
+	err := t.refresh(key, unbounded(context.Background()), unbounded(t.ctx))
+	if err != nil {
+		var ownerErr *ownerReadError
+		if stderrors.As(err, &ownerErr) {
+			// as before, a failed owner read leaves the providers in place
+			return
+		}
+		log.Panicf("%s", err)
+	}
+}
 
+// callContext gives the context for one database call and its cancel
+type callContext func() (context.Context, context.CancelFunc)
+
+// unbounded gives ctx itself for every call
+func unbounded(ctx context.Context) callContext {
+	return func() (context.Context, context.CancelFunc) {
+		return ctx, func() {}
+	}
+}
+
+// ownerReadError is a failed read of a provider's owner, other than
+// NotFound. The watch callback ignores it, as it always has; resync returns
+// it.
+type ownerReadError struct {
+	err error
+}
+
+func (e *ownerReadError) Error() string {
+	return fmt.Sprintf("failed to read the owner of a provider: %s", e.err)
+}
+
+func (e *ownerReadError) Unwrap() error {
+	return e.err
+}
+
+// refresh updates the observer table for the provider of key, and deletes
+// the providers of its owner once that owner no longer exists. Reads run on
+// the contexts readCtx gives, the delete on the one writeCtx gives, one per
+// call.
+func (t *ProviderTable) refresh(key *providerKey, readCtx, writeCtx callContext) error {
 	// ensure updating the observer table based on availability
 	// or unavailability of provider
 	obKey := &observerCountKey{
 		ExtKey: key.ExtKey,
 	}
-	cnt, err := t.col.Count(context.Background(), obKey)
+	ctx, cancel := readCtx()
+	cnt, err := t.col.Count(ctx, obKey)
+	cancel()
 	if err != nil {
-		log.Panicf("failed to fetch count of providers: %s", err)
+		return fmt.Errorf("failed to fetch count of providers: %w", err)
 	}
 	if cnt == 0 {
 		t.oTbl.deleteProvider(obKey.ExtKey)
@@ -94,12 +138,14 @@ func (t *ProviderTable) Callback(op string, wKey interface{}) {
 	}
 
 	entry := &providerData{}
-	err = t.col.FindOne(context.Background(), key, entry)
+	ctx, cancel = readCtx()
+	err = t.col.FindOne(ctx, key, entry)
+	cancel()
 	if err != nil {
 		if errors.IsNotFound(err) {
-			return
+			return nil
 		}
-		log.Panicf("failed to find the entry while working with: %s", err)
+		return fmt.Errorf("failed to find the entry while working with: %w", err)
 	}
 
 	oKey := &ownerKey{
@@ -108,20 +154,26 @@ func (t *ProviderTable) Callback(op string, wKey interface{}) {
 
 	oData := &ownerData{}
 
-	err = ownerTable.col.FindOne(context.Background(), oKey, oData)
-
-	if err != nil {
-		if errors.IsNotFound(err) {
-			filter := bson.D{{
-				Key:   "owner",
-				Value: oKey.Name,
-			}}
-			_, err := t.col.DeleteMany(t.ctx, filter)
-			if err != nil && !errors.IsNotFound(err) {
-				log.Panicf("failed to perform delete of providers for owner %s, got error: %s", oKey.Name, err)
-			}
-		}
+	ctx, cancel = readCtx()
+	err = ownerTable.col.FindOne(ctx, oKey, oData)
+	cancel()
+	if err == nil {
+		return nil
 	}
+	if !errors.IsNotFound(err) {
+		return &ownerReadError{err: err}
+	}
+	filter := bson.D{{
+		Key:   "owner",
+		Value: oKey.Name,
+	}}
+	ctx, cancel = writeCtx()
+	_, err = t.col.DeleteMany(ctx, filter)
+	cancel()
+	if err != nil && !errors.IsNotFound(err) {
+		return fmt.Errorf("failed to perform delete of providers for owner %s, got error: %w", oKey.Name, err)
+	}
+	return nil
 }
 
 // callback function to handle release of owner object
@@ -148,15 +200,40 @@ func (t *ProviderTable) handleOwnerRelease(op string, wKey any) {
 func (t *ProviderTable) resync(ctx context.Context) error {
 	log.Printf("provider-table: change stream lost continuity, reloading providers")
 	list := []listKeyEntry{}
-	if err := t.col.FindMany(ctx, nil, &list); err != nil {
+	readCtx, cancel := withResyncDeadline(ctx)
+	err := t.col.FindMany(readCtx, nil, &list)
+	cancel()
+	if err != nil {
 		// returned, so the watch reopens and runs the reload again
 		log.Printf("provider-table: failed to reload providers after a loss of continuity: %s", err)
 		return err
 	}
+	// Each provider is refreshed with every call bounded. As in
+	// cleanupOrphans, an Unavailable error ends the pass at once, since
+	// each further call would wait out its own deadline; any other error
+	// lets the rest be refreshed, and the first one is returned so the
+	// watch runs the reload again.
+	bounded := func() (context.Context, context.CancelFunc) {
+		return withResyncDeadline(ctx)
+	}
 	present := map[any]struct{}{}
+	var failed error
 	for _, entry := range list {
 		present[entry.Key.ExtKey] = struct{}{}
-		t.Callback("insert", entry.Key)
+		err := t.refresh(entry.Key, bounded, bounded)
+		if err == nil {
+			continue
+		}
+		log.Printf("provider-table: failed to refresh a provider after a loss of continuity: %s", err)
+		if errors.IsUnavailable(err) {
+			return err
+		}
+		if failed == nil {
+			failed = err
+		}
+	}
+	if failed != nil {
+		return failed
 	}
 	for _, extKey := range t.oTbl.getProviderList() {
 		if _, ok := present[extKey]; !ok {

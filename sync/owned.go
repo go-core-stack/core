@@ -42,16 +42,28 @@ type ownedEntries struct {
 	// scanning for orphans again; set for lock tables not opted in with
 	// WithLockGapResync
 	noGapResync bool
+
+	// owners is the owner-table collection cleanupOrphans reads owners
+	// from; nil means the package's owner-table. Tests set it to a fake.
+	owners db.StoreCollection
+}
+
+// ownerCol is the owner-table collection cleanupOrphans reads owners from
+func (o *ownedEntries) ownerCol() db.StoreCollection {
+	if o.owners != nil {
+		return o.owners
+	}
+	return ownerTable.col
 }
 
 // deleteOwner deletes every entry written by the named owner. Finding none
 // is not an error.
-func (o *ownedEntries) deleteOwner(owner string) error {
+func (o *ownedEntries) deleteOwner(ctx context.Context, owner string) error {
 	filter := bson.D{{
 		Key:   "owner",
 		Value: owner,
 	}}
-	_, err := o.col.DeleteMany(o.ctx, filter)
+	_, err := o.col.DeleteMany(ctx, filter)
 	if err != nil && !errors.IsNotFound(err) {
 		return err
 	}
@@ -77,7 +89,7 @@ func releaseOwned(col db.StoreCollection, key any, owner string) error {
 // its entries go too.
 func (o *ownedEntries) handleOwnerRelease(op string, wKey any) {
 	key := wKey.(*ownerKey)
-	if err := o.deleteOwner(key.Name); err != nil {
+	if err := o.deleteOwner(o.ctx, key.Name); err != nil {
 		log.Panicf("failed to perform delete of %s for owner %s, got error: %s", o.kind, key.Name, err)
 	}
 }
@@ -101,7 +113,7 @@ func (o *ownedEntries) checkOwner(wKey any) {
 	oData := &ownerData{}
 	err = ownerTable.col.FindOne(context.Background(), oKey, oData)
 	if err != nil && errors.IsNotFound(err) {
-		if err := o.deleteOwner(oKey.Name); err != nil {
+		if err := o.deleteOwner(o.ctx, oKey.Name); err != nil {
 			log.Panicf("failed to perform delete of %s for owner %s, got error: %s", o.kind, oKey.Name, err)
 		}
 	}
@@ -117,7 +129,11 @@ func (o *ownedEntries) cleanupOrphans(ctx context.Context) error {
 	// only the owner is needed; an entry may carry meta of any size
 	var entries []ownedEntry
 	ownerOnly := options.Find().SetProjection(bson.D{{Key: "owner", Value: 1}})
-	err := o.col.FindMany(ctx, nil, &entries, ownerOnly)
+	// each call is bounded, so a server that stopped answering fails the
+	// scan and the watch runs it again instead of staying in Resyncing
+	scanCtx, cancel := withResyncDeadline(ctx)
+	err := o.col.FindMany(scanCtx, nil, &entries, ownerOnly)
+	cancel()
 	if err != nil {
 		log.Printf("%s: failed to scan %s for orphan cleanup: %v", o.prefix, o.kind, err)
 		return err
@@ -132,25 +148,39 @@ func (o *ownedEntries) cleanupOrphans(ctx context.Context) error {
 	}
 
 	// Check each owner against the owner-table and delete orphans. Every
-	// owner is checked; the first failure is returned, so a resync runs the
-	// scan again.
+	// owner is checked despite a failure of its own, and the first failure
+	// is returned, so a resync runs the scan again. An Unavailable error
+	// (the server stopped answering, or a call ran out its deadline) ends
+	// the pass at once: each further call would wait out its own deadline,
+	// holding the watch in Resyncing for one bound per call.
 	var failed error
 	for ownerName := range owners {
 		oKey := &ownerKey{Name: ownerName}
 		oData := &ownerData{}
-		err := ownerTable.col.FindOne(ctx, oKey, oData)
+		readCtx, cancel := withResyncDeadline(ctx)
+		err := o.ownerCol().FindOne(readCtx, oKey, oData)
+		cancel()
 		if err == nil {
 			continue
 		}
 		if !errors.IsNotFound(err) {
 			log.Printf("%s: failed to read owner %s for orphan cleanup: %v", o.prefix, ownerName, err)
+			if errors.IsUnavailable(err) {
+				return err
+			}
 			if failed == nil {
 				failed = err
 			}
 			continue
 		}
-		if delErr := o.deleteOwner(ownerName); delErr != nil {
+		delCtx, cancel := withResyncDeadline(ctx)
+		delErr := o.deleteOwner(delCtx, ownerName)
+		cancel()
+		if delErr != nil {
 			log.Printf("%s: failed to delete orphaned %s for owner %s: %v", o.prefix, o.kind, ownerName, delErr)
+			if errors.IsUnavailable(delErr) {
+				return delErr
+			}
 			if failed == nil {
 				failed = delErr
 			}
