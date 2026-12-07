@@ -100,6 +100,21 @@ err = logger.Start(ctx, db.WithResync(func(ctx context.Context) error {
 - Without a hook, a loss of continuity is terminal (`StreamHealth.Gaps`
   counts these): the watch panics, or runs the `WithOnWatchFailed` hook
   when one is registered.
+- A hook that cannot reload, or that needs to say where the gap starts,
+  can register `db.WithResyncHealth` instead. It receives the watch's
+  `StreamHealth` as it was when continuity was first lost. `LastEvent`
+  is when the last event before the gap was delivered (zero if none
+  was), and the gap ends at the reopen, just before the hook runs.
+  `LastErr` is the error that lost continuity, and `State` is
+  `resyncing`. A retried hook gets the same snapshot. The other rules above still apply.
+  Of `WithResync` and `WithResyncHealth`, the one given last wins.
+
+  ```go
+  err = logger.Start(ctx, db.WithResyncHealth(func(ctx context.Context, lost db.StreamHealth) error {
+      // events after lost.LastEvent and before now were not logged
+      return nil
+  }))
+  ```
 
 ### What the library's own tables do on resync
 
@@ -183,12 +198,8 @@ instead:
 ## Client connection tuning
 
 How fast a stream resumes after the primary is lost depends mostly on how
-fast the driver notices. For a replica set, set these in the URI
-(`MongoConfig.Uri`):
-
-```
-mongodb://host-0,host-1,host-2/?replicaSet=rs0&connectTimeoutMS=5000&heartbeatFrequencyMS=2000
-```
+fast the driver notices. `NewMongoClient` sets these defaults, which are
+tighter than the driver's own:
 
 - `heartbeatFrequencyMS=2000`: the driver checks the servers every 2 s
   instead of every 10 s, so it finds the new primary sooner.
@@ -196,6 +207,14 @@ mongodb://host-0,host-1,host-2/?replicaSet=rs0&connectTimeoutMS=5000&heartbeatFr
   gives up after 5 s instead of 30 s.
 - If you set `timeoutMS`, it must be longer than `MaxAwaitTime` (10 s by
   default), or `NewMongoClient` returns `InvalidArgument`.
+
+Each one applies only when the URI (`MongoConfig.Uri`) does not set that
+option itself, so a value in the URI always wins. To keep the driver's
+defaults, set them in the URI:
+
+```
+mongodb://host-0,host-1,host-2/?replicaSet=rs0&connectTimeoutMS=30000&heartbeatFrequencyMS=10000
+```
 
 ## Server version
 

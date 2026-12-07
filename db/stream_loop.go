@@ -155,8 +155,10 @@ type watchLoop struct {
 	// errContinuityLost, since nothing made up for the missed events. When it
 	// returns an error, nothing was made up for either: the stream is closed,
 	// stays resyncing and is reopened from now with backoff, and the hook
-	// runs again.
-	onResync func(ctx context.Context) error
+	// runs again. lost is the stream's health when continuity was first
+	// lost, kept across failed runs, so a hook can tell where the gap
+	// starts (lost.LastEvent).
+	onResync func(ctx context.Context, lost StreamHealth) error
 	// onTerminal runs once, when the stream first becomes Terminal
 	onTerminal func(h StreamHealth)
 	// first is a stream already opened by the caller, used for the first
@@ -298,6 +300,8 @@ func (w *watchLoop) run(ctx context.Context) error {
 		budgetFrom time.Time
 		openedAt   time.Time
 		resync     bool
+		// lost is the health when continuity was lost, for the resync hook
+		lost StreamHealth
 		// gap is set once continuity was lost with no resync hook; the
 		// stream then stays failed
 		gap bool
@@ -335,8 +339,15 @@ func (w *watchLoop) run(ctx context.Context) error {
 			w.terminal()
 			return
 		}
-		resync = true
 		w.setState(StreamResyncing, err)
+		// a resync already pending keeps the snapshot of the first loss:
+		// the gap the hook makes up for starts there. It is taken after the
+		// state is set, so lost.LastErr is the error that lost continuity
+		// and lost.State is StreamResyncing
+		if !resync {
+			lost = w.Health()
+		}
+		resync = true
 	}
 	// ended decides what to do after an open failed or a stream ended; it
 	// returns false with the loop's result when the loop must end
@@ -413,7 +424,7 @@ func (w *watchLoop) run(ctx context.Context) error {
 		if resync {
 			// the stream is open from now, so changes made while the hook
 			// reloads are delivered after it
-			if err := w.onResync(ctx); err != nil {
+			if err := w.onResync(ctx, lost); err != nil {
 				err = base.Join(errResyncFailed, err)
 				log.Printf("change stream resync failed, reopening to run it again: %v", err)
 				w.setState(StreamResyncing, err)
