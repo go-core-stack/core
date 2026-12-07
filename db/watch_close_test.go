@@ -291,6 +291,9 @@ func Test_DeadlineEndsWatchQuietly(t *testing.T) {
 	if err := col.Watch(ctx, nil, func(string, any) {}); err != nil {
 		t.Fatalf("failed to start watch: %s", err)
 	}
+	// See the test's own loop first, so the wait for 0 below cannot pass on
+	// a loop that never started.
+	waitStreamLoops(t, before, 1)
 	waitStreamLoops(t, before, 0)
 }
 
