@@ -446,3 +446,23 @@ func TestProviderStartupReloadRetries(t *testing.T) {
 		}
 	})
 }
+
+// A Count that times out reaches refresh's caller as Unavailable, with the
+// deadline still its cause: refresh's error keeps the Count error's code and
+// cause, so callers that classify by code and callers that test the cause
+// both see it.
+func TestProviderRefreshKeepsUnavailableAndDeadlineCause(t *testing.T) {
+	col := &providersScan{fail: errors.WrapErr(errors.Unavailable, context.DeadlineExceeded)}
+	tbl := &ProviderTable{col: col}
+	call := unbounded(context.Background())
+	err := tbl.refresh(&providerKey{ExtKey: "p-1"}, call, call)
+	if err == nil {
+		t.Fatal("refresh returned nil, want the Count error")
+	}
+	if code := errors.GetErrCode(err); code != errors.Unavailable {
+		t.Errorf("GetErrCode(refresh error) = %v, want Unavailable", code)
+	}
+	if !base.Is(err, context.DeadlineExceeded) {
+		t.Errorf("refresh error %v does not wrap context.DeadlineExceeded", err)
+	}
+}
