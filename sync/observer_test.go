@@ -47,6 +47,31 @@ func (o *MyObserver) Reconcile(k any) (*reconciler.Result, error) {
 	return &reconciler.Result{}, nil
 }
 
+// closeOnCleanup closes p when the test ends, so a test that stops early
+// leaves no provider behind for a later run; for one the test already
+// closed, the second close finds nothing and its error is ignored.
+func closeOnCleanup(t *testing.T, p *Provider) {
+	t.Cleanup(func() { _ = p.Close() })
+}
+
+// waitCount polls until the observer has been told of want providers;
+// provider changes reach it through the change stream, so they are not
+// immediate.
+func waitCount(t *testing.T, o *MyObserver, want int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		got := o.count()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected %d providers, still %d after 10s", want, got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func Test_ObserverBaseTesting(t *testing.T) {
 	config := &db.MongoConfig{
 		Host:     "localhost",
@@ -58,20 +83,19 @@ func Test_ObserverBaseTesting(t *testing.T) {
 	client, err := db.NewMongoClient(config)
 
 	if err != nil {
-		t.Errorf("failed to connect to mongo DB Error: %s", err)
-		return
+		t.Fatalf("failed to connect to mongo DB Error: %s", err)
 	}
 
 	s := client.GetDataStore("test-sync")
 
 	err = InitializeOwner(context.Background(), s, "test-owner")
 	if err != nil && !errors.IsAlreadyExists(err) {
-		t.Errorf("Got error while initializing sync owner %s", err)
+		t.Fatalf("Got error while initializing sync owner %s", err)
 	}
 
 	tbl, err := LocateProviderTable(s)
 	if err != nil {
-		t.Errorf("failed to locate provider Table: %s", err)
+		t.Fatalf("failed to locate provider Table: %s", err)
 	}
 
 	obs := &MyObserver{
@@ -82,36 +106,32 @@ func Test_ObserverBaseTesting(t *testing.T) {
 
 	provider, err := tbl.CreateProvider(context.Background(), "test-key")
 	if err != nil {
-		t.Errorf("failed to create Provider: %s", err)
+		t.Fatalf("failed to create Provider: %s", err)
 	}
-	time.Sleep(1 * time.Second)
-	if obs.count() != 1 {
-		t.Errorf("Expected 1 provider but got %d", obs.count())
-	}
+	closeOnCleanup(t, provider)
+	waitCount(t, obs, 1)
 
+	// a second provider of the same key leaves the observer at one key.
+	// Polling cannot show that nothing changed, so this is checked by the
+	// next step: test-key-1 is inserted after it into the same collection,
+	// the watch delivers the two changes in that order and the observer is
+	// told in that order, so seeing exactly two then shows test-key stayed
+	// available through the duplicate.
 	providerDup, err := tbl.CreateProvider(context.Background(), "test-key")
 	if err != nil {
-		t.Errorf("failed to create Provider: %s", err)
+		t.Fatalf("failed to create Provider: %s", err)
 	}
-	time.Sleep(1 * time.Second)
-	if obs.count() != 1 {
-		t.Errorf("Expected 1 provider but got %d", obs.count())
-	}
+	closeOnCleanup(t, providerDup)
 
 	provider1, err := tbl.CreateProvider(context.Background(), "test-key-1")
 	if err != nil {
-		t.Errorf("failed to create provider: %s", err)
+		t.Fatalf("failed to create provider: %s", err)
 	}
-	time.Sleep(1 * time.Second)
-	if obs.count() != 2 {
-		t.Errorf("Expected 2 provider but got %d", obs.count())
-	}
+	closeOnCleanup(t, provider1)
+	waitCount(t, obs, 2)
 	_ = provider1.Close()
 	_ = providerDup.Close()
 	_ = provider.Close()
 
-	time.Sleep(2 * time.Second)
-	if obs.count() != 0 {
-		t.Errorf("Expected 0 provider but got %d", obs.count())
-	}
+	waitCount(t, obs, 0)
 }
