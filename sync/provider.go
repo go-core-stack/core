@@ -71,6 +71,19 @@ type ProviderTable struct {
 
 	// owner cleanup for the providers in col
 	owned *ownedEntries
+
+	// owners is the owner-table collection refresh reads a provider's
+	// owner from; nil means the package's owner-table. Tests set it to a
+	// fake.
+	owners db.StoreCollection
+}
+
+// ownerCol is the owner-table collection refresh reads owners from
+func (t *ProviderTable) ownerCol() db.StoreCollection {
+	if t.owners != nil {
+		return t.owners
+	}
+	return ownerTable.col
 }
 
 // Provider Table callback function, currently meant for
@@ -129,7 +142,7 @@ func (t *ProviderTable) refresh(key *providerKey, readCtx, writeCtx callContext)
 	cnt, err := t.col.Count(ctx, obKey)
 	cancel()
 	if err != nil {
-		return fmt.Errorf("failed to fetch count of providers: %w", err)
+		return errors.WrapErrf(errors.GetErrCode(err), err, "failed to fetch count of providers")
 	}
 	if cnt == 0 {
 		t.oTbl.deleteProvider(obKey.ExtKey)
@@ -145,7 +158,7 @@ func (t *ProviderTable) refresh(key *providerKey, readCtx, writeCtx callContext)
 		if errors.IsNotFound(err) {
 			return nil
 		}
-		return fmt.Errorf("failed to find the entry while working with: %w", err)
+		return errors.WrapErrf(errors.GetErrCode(err), err, "failed to find the entry while working with")
 	}
 
 	oKey := &ownerKey{
@@ -155,7 +168,7 @@ func (t *ProviderTable) refresh(key *providerKey, readCtx, writeCtx callContext)
 	oData := &ownerData{}
 
 	ctx, cancel = readCtx()
-	err = ownerTable.col.FindOne(ctx, oKey, oData)
+	err = t.ownerCol().FindOne(ctx, oKey, oData)
 	cancel()
 	if err == nil {
 		return nil
@@ -171,7 +184,7 @@ func (t *ProviderTable) refresh(key *providerKey, readCtx, writeCtx callContext)
 	_, err = t.col.DeleteMany(ctx, filter)
 	cancel()
 	if err != nil && !errors.IsNotFound(err) {
-		return fmt.Errorf("failed to perform delete of providers for owner %s, got error: %w", oKey.Name, err)
+		return errors.WrapErrf(errors.GetErrCode(err), err, "failed to perform delete of providers for owner %s", oKey.Name)
 	}
 	return nil
 }
