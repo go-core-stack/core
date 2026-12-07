@@ -199,20 +199,33 @@ func (t *ProviderTable) handleOwnerRelease(op string, wKey any) {
 // Controllers are notified only for what changed.
 func (t *ProviderTable) resync(ctx context.Context) error {
 	log.Printf("provider-table: change stream lost continuity, reloading providers")
+	present, err := t.refreshStored(ctx)
+	if err != nil {
+		// returned, so the watch reopens and runs the reload again
+		return err
+	}
+	for _, extKey := range t.oTbl.getProviderList() {
+		if _, ok := present[extKey]; !ok {
+			t.oTbl.deleteProvider(extKey)
+		}
+	}
+	return nil
+}
+
+// refreshStored lists the providers stored now and refreshes each, with
+// every database call bounded by the resync deadline, and returns the
+// external keys listed. As in cleanupOrphans, an Unavailable error ends the
+// pass at once, since each further call would wait out its own deadline;
+// any other error lets the rest be refreshed, and the first one is returned.
+func (t *ProviderTable) refreshStored(ctx context.Context) (map[any]struct{}, error) {
 	list := []listKeyEntry{}
 	readCtx, cancel := withResyncDeadline(ctx)
 	err := t.col.FindMany(readCtx, nil, &list)
 	cancel()
 	if err != nil {
-		// returned, so the watch reopens and runs the reload again
-		log.Printf("provider-table: failed to reload providers after a loss of continuity: %s", err)
-		return err
+		log.Printf("provider-table: failed to list providers: %s", err)
+		return nil, err
 	}
-	// Each provider is refreshed with every call bounded. As in
-	// cleanupOrphans, an Unavailable error ends the pass at once, since
-	// each further call would wait out its own deadline; any other error
-	// lets the rest be refreshed, and the first one is returned so the
-	// watch runs the reload again.
 	bounded := func() (context.Context, context.CancelFunc) {
 		return withResyncDeadline(ctx)
 	}
@@ -224,23 +237,58 @@ func (t *ProviderTable) resync(ctx context.Context) error {
 		if err == nil {
 			continue
 		}
-		log.Printf("provider-table: failed to refresh a provider after a loss of continuity: %s", err)
+		log.Printf("provider-table: failed to refresh a provider: %s", err)
 		if errors.IsUnavailable(err) {
-			return err
+			return nil, err
 		}
 		if failed == nil {
 			failed = err
 		}
 	}
 	if failed != nil {
-		return failed
+		return nil, failed
 	}
-	for _, extKey := range t.oTbl.getProviderList() {
-		if _, ok := present[extKey]; !ok {
-			t.oTbl.deleteProvider(extKey)
+	return present, nil
+}
+
+// startupReload adds the providers already stored when the table is
+// located. It runs beside the live watch, so unlike resync it removes
+// nothing: a provider the watch inserted after the listing must stay. Its
+// error is logged and returned; LocateProviderTableWithName runs it again
+// through retryStartupReload until a pass succeeds.
+func (t *ProviderTable) startupReload(ctx context.Context) error {
+	_, err := t.refreshStored(ctx)
+	if err != nil {
+		log.Printf("provider-table: startup reload of providers failed: %s", err)
+	}
+	return err
+}
+
+// the wait before the first retry of a failed startup reload, and the
+// most it grows to
+const (
+	startupReloadFirstRetry = time.Second
+	startupReloadMaxRetry   = 30 * time.Second
+)
+
+// retryStartupReload runs reload until a pass succeeds or ctx ends. After a
+// failed pass it waits first, then twice as long after each further failure,
+// up to maxWait. A failed startup reload is not repaired by the watch: resync
+// runs only when the stream loses continuity, so a provider the reload
+// missed would otherwise stay absent until its next event. A pass is safe to
+// repeat: it removes nothing and reads each provider's count live.
+func retryStartupReload(ctx context.Context, reload func(context.Context) error, first, maxWait time.Duration) {
+	wait := first
+	for reload(ctx) != nil {
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 		}
+		wait = min(2*wait, maxWait)
 	}
-	return nil
 }
 
 // Allow a reconciler controller to register and get notified for availability
@@ -363,18 +411,7 @@ func LocateProviderTableWithName(store db.Store, name string) (*ProviderTable, e
 		return nil, err
 	}
 
-	go func() {
-		list := []listKeyEntry{}
-
-		err = table.col.FindMany(ctx, nil, &list)
-		if err != nil {
-			return
-		}
-
-		for _, entry := range list {
-			table.Callback("insert", entry.Key)
-		}
-	}()
+	go retryStartupReload(ctx, table.startupReload, startupReloadFirstRetry, startupReloadMaxRetry)
 
 	return table, nil
 }

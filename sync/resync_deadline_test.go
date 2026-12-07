@@ -95,7 +95,7 @@ func TestResyncHooksBoundTheirReads(t *testing.T) {
 			t.Errorf("ProviderTable.resync: provider count had no deadline")
 		}
 		if col.counts != 1 {
-			t.Errorf("counts = %d, want 1: the pass goes on after Unavailable", col.counts)
+			t.Errorf("counts = %d, want 1: the pass stops at Unavailable", col.counts)
 		}
 	})
 
@@ -181,7 +181,7 @@ func TestCleanupOrphansBoundsOwnerCalls(t *testing.T) {
 			t.Errorf("owner read had no deadline")
 		}
 		if reads.reads != 1 {
-			t.Errorf("owner reads = %d, want 1: the pass goes on after Unavailable", reads.reads)
+			t.Errorf("owner reads = %d, want 1: the pass stops at Unavailable", reads.reads)
 		}
 		if col.deletes != 0 {
 			t.Errorf("deletes = %d, want 0", col.deletes)
@@ -197,7 +197,7 @@ func TestCleanupOrphansBoundsOwnerCalls(t *testing.T) {
 			t.Errorf("orphan delete had no deadline")
 		}
 		if col.deletes != 1 {
-			t.Errorf("deletes = %d, want 1: the pass goes on after Unavailable", col.deletes)
+			t.Errorf("deletes = %d, want 1: the pass stops at Unavailable", col.deletes)
 		}
 	})
 
@@ -329,4 +329,124 @@ func TestProviderResyncBoundsOwnerGoneDelete(t *testing.T) {
 	if !col.delDeadline {
 		t.Errorf("owner-gone delete had no deadline")
 	}
+}
+
+// The startup reload of a located provider table bounds its calls as resync
+// does: a listing or a provider read that never answers fails within the
+// bound, and the reload ends instead of holding its goroutine until the
+// table is cancelled.
+func TestProviderStartupReloadBoundsItsReads(t *testing.T) {
+	shortResyncReadTimeout(t, 50*time.Millisecond)
+	limit := 2 * time.Second
+
+	t.Run("listing", func(t *testing.T) {
+		col := &hangingReads{}
+		tbl := &ProviderTable{col: col}
+		runHook(t, "ProviderTable.startupReload", limit, tbl.startupReload)
+		if !col.hasDeadline {
+			t.Errorf("startupReload: listing had no deadline")
+		}
+	})
+
+	t.Run("provider refresh", func(t *testing.T) {
+		col := &providersScan{n: 3, hangCount: true}
+		tbl := &ProviderTable{col: col}
+		runHook(t, "ProviderTable.startupReload", limit, tbl.startupReload)
+		if !col.countDeadline {
+			t.Errorf("startupReload: provider count had no deadline")
+		}
+		if col.counts != 1 {
+			t.Errorf("counts = %d, want 1: the pass stops at Unavailable", col.counts)
+		}
+	})
+}
+
+// A failed refresh of one provider at startup is logged and returned, not a
+// panic, and the other providers are still refreshed.
+func TestProviderStartupReloadDoesNotPanic(t *testing.T) {
+	perProvider := errors.Wrap(errors.InvalidArgument, "bad provider entry")
+	col := &providersScan{n: 3, fail: perProvider}
+	tbl := &ProviderTable{col: col}
+	if err := tbl.startupReload(context.Background()); !base.Is(err, perProvider) {
+		t.Errorf("startupReload returned %v, want %v", err, perProvider)
+	}
+	if col.counts != 3 {
+		t.Errorf("counts = %d, want 3: the reload stopped on a per-provider error", col.counts)
+	}
+}
+
+// The startup reload runs beside the live watch, so it removes no provider
+// from the observer table: one the watch inserted after the listing stays.
+func TestProviderStartupReloadKeepsWatchedProviders(t *testing.T) {
+	col := &providersScan{n: 0}
+	tbl := &ProviderTable{col: col, oTbl: &observerTable{providers: map[any]struct{}{"late": {}}}}
+	if err := tbl.startupReload(context.Background()); err != nil {
+		t.Fatalf("startupReload returned %v", err)
+	}
+	if !tbl.oTbl.isProviderAvailable("late") {
+		t.Errorf("startupReload removed a provider the watch inserted")
+	}
+}
+
+// A failed startup reload is run again until a pass succeeds, and the retry
+// loop ends when the table's context is cancelled, even while passes keep
+// failing.
+func TestProviderStartupReloadRetries(t *testing.T) {
+	first, maxWait := time.Millisecond, 4*time.Millisecond
+	unavailable := errors.Wrap(errors.Unavailable, "server not answering")
+
+	t.Run("failing first pass is retried", func(t *testing.T) {
+		passes := 0
+		reload := func(context.Context) error {
+			passes++
+			if passes == 1 {
+				return unavailable
+			}
+			return nil
+		}
+		done := make(chan struct{})
+		go func() {
+			retryStartupReload(context.Background(), reload, first, maxWait)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("retry loop still running after a pass succeeded")
+		}
+		if passes != 2 {
+			t.Errorf("passes = %d, want 2: a failed first pass, then one that succeeds", passes)
+		}
+	})
+
+	t.Run("exits on cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		failed := make(chan struct{}, 1)
+		reload := func(context.Context) error {
+			select {
+			case failed <- struct{}{}:
+			default:
+			}
+			return unavailable
+		}
+		done := make(chan struct{})
+		go func() {
+			retryStartupReload(ctx, reload, first, maxWait)
+			close(done)
+		}()
+		for i := 0; i < 2; i++ { // the first pass, then at least one retry
+			select {
+			case <-failed:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("failed pass %d was not retried", i)
+			}
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("retry loop still running after its context was cancelled")
+		}
+	})
 }
