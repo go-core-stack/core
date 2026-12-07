@@ -37,6 +37,11 @@ type ownedEntries struct {
 
 	// log prefix naming the table kind ("lock-table")
 	prefix string
+
+	// noGapResync leaves a gap in the table's watches terminal instead of
+	// scanning for orphans again; set for lock tables not opted in with
+	// WithLockGapResync
+	noGapResync bool
 }
 
 // deleteOwner deletes every entry written by the named owner. Finding none
@@ -105,15 +110,17 @@ func (o *ownedEntries) checkOwner(wKey any) {
 // cleanupOrphans scans all existing entries and deletes those whose owner no
 // longer exists in the owner-table. It runs once when a table is located, for
 // entries left by a process that died and aged out before this one started
-// watching: no change event will fire for those.
-func (o *ownedEntries) cleanupOrphans() {
+// watching: no change event will fire for those. It runs again whenever a
+// watch of the table or of the owner-table lost continuity, as owner deletes
+// and entry writes missed then would leave the same orphans.
+func (o *ownedEntries) cleanupOrphans(ctx context.Context) error {
 	// only the owner is needed; an entry may carry meta of any size
 	var entries []ownedEntry
 	ownerOnly := options.Find().SetProjection(bson.D{{Key: "owner", Value: 1}})
-	err := o.col.FindMany(context.Background(), nil, &entries, ownerOnly)
+	err := o.col.FindMany(ctx, nil, &entries, ownerOnly)
 	if err != nil {
 		log.Printf("%s: failed to scan %s for orphan cleanup: %v", o.prefix, o.kind, err)
-		return
+		return err
 	}
 
 	// Collect unique owners from all entries.
@@ -124,19 +131,34 @@ func (o *ownedEntries) cleanupOrphans() {
 		}
 	}
 
-	// Check each owner against the owner-table and delete orphans.
+	// Check each owner against the owner-table and delete orphans. Every
+	// owner is checked; the first failure is returned, so a resync runs the
+	// scan again.
+	var failed error
 	for ownerName := range owners {
 		oKey := &ownerKey{Name: ownerName}
 		oData := &ownerData{}
-		err := ownerTable.col.FindOne(context.Background(), oKey, oData)
-		if err != nil && errors.IsNotFound(err) {
-			if delErr := o.deleteOwner(ownerName); delErr != nil {
-				log.Printf("%s: failed to delete orphaned %s for owner %s: %v", o.prefix, o.kind, ownerName, delErr)
-			} else {
-				log.Printf("%s: cleaned up orphaned %s for owner %s", o.prefix, o.kind, ownerName)
+		err := ownerTable.col.FindOne(ctx, oKey, oData)
+		if err == nil {
+			continue
+		}
+		if !errors.IsNotFound(err) {
+			log.Printf("%s: failed to read owner %s for orphan cleanup: %v", o.prefix, ownerName, err)
+			if failed == nil {
+				failed = err
 			}
+			continue
+		}
+		if delErr := o.deleteOwner(ownerName); delErr != nil {
+			log.Printf("%s: failed to delete orphaned %s for owner %s: %v", o.prefix, o.kind, ownerName, delErr)
+			if failed == nil {
+				failed = delErr
+			}
+		} else {
+			log.Printf("%s: cleaned up orphaned %s for owner %s", o.prefix, o.kind, ownerName)
 		}
 	}
+	return failed
 }
 
 // watchOwnerRelease subscribes to owner-table deletes, so an owner's entries
@@ -151,5 +173,20 @@ func (o *ownedEntries) watchOwnerRelease(ctx context.Context) error {
 			}},
 		}},
 	}
-	return ownerTable.col.Watch(ctx, matchDeleteStage, o.handleOwnerRelease)
+	return ownerTable.col.Watch(ctx, matchDeleteStage, o.handleOwnerRelease, o.watchOptions()...)
+}
+
+// watchOptions are the options every watch of an owned table registers.
+// With gap resync on, the events missed in a gap were owner deletes or entry
+// writes, and both are made up for by scanning for orphans again; with it
+// off, a gap is terminal and the watch panics, as it did before resuming was
+// added.
+func (o *ownedEntries) watchOptions() []db.WatchOption {
+	if o.noGapResync {
+		return nil
+	}
+	return []db.WatchOption{db.WithResync(func(ctx context.Context) error {
+		log.Printf("%s: change stream lost continuity, scanning %s for orphans again", o.prefix, o.kind)
+		return o.cleanupOrphans(ctx)
+	})}
 }

@@ -211,7 +211,7 @@ func LocateEphemeralTable[K any, M any](store db.Store, name string) (*Ephemeral
 
 	// check the owner of every entry written, for one written by an owner
 	// that aged out around the write
-	err = col.Watch(ctx, nil, table.callback)
+	err = col.Watch(ctx, nil, table.callback, table.owned.watchOptions()...)
 	if err != nil {
 		cancelFn()
 		return nil, err
@@ -219,7 +219,7 @@ func LocateEphemeralTable[K any, M any](store db.Store, name string) (*Ephemeral
 
 	// entries of owners that were gone before this process started watching
 	// get no change event, so scan for them once
-	table.owned.cleanupOrphans()
+	_ = table.owned.cleanupOrphans(context.Background())
 
 	lockTables[lockTableKey{store.Name(), name}] = table
 	return table, nil

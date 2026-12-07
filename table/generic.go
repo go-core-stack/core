@@ -222,13 +222,32 @@ type Table[K any, E any] struct {
 	col db.StoreCollection
 }
 
+// TableOption configures a Table when it is initialized
+type TableOption func(*tableConfig)
+
+type tableConfig struct {
+	gapResync bool
+}
+
+// WithGapResync makes the table survive a loss of continuity of its change
+// stream (events may have been missed) by notifying every stored key to the
+// reconcilers again, instead of ending the process. A row deleted in the
+// gap is not notified, since the table keeps no copy of its rows, and a
+// controller's in-memory per-key state is kept, where a restart would have
+// cleared it. Opt in only when the table's controllers are fine with both.
+// Without it, a gap is terminal and the watch panics, so the process
+// restarts and re-lists every key.
+func WithGapResync() TableOption {
+	return func(c *tableConfig) { c.gapResync = true }
+}
+
 // Initialize sets up the Table with the provided db.StoreCollection.
 // It performs sanity checks on the entry and key types and registers the key type with the collection.
 // Must be called before any other operation.
 //
 // Returns an error if the table is already initialized, the entry or key type is a pointer,
 // or if the collection setup fails.
-func (t *Table[K, E]) Initialize(col db.StoreCollection) error {
+func (t *Table[K, E]) Initialize(col db.StoreCollection, opts ...TableOption) error {
 	if t.col != nil {
 		return errors.Wrapf(errors.AlreadyExists, "Table is already initialized")
 	}
@@ -248,8 +267,17 @@ func (t *Table[K, E]) Initialize(col db.StoreCollection) error {
 		return err
 	}
 
+	var cfg tableConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	var watchOpts []db.WatchOption
+	if cfg.gapResync {
+		watchOpts = append(watchOpts, db.WithResync(t.resync))
+	}
+
 	// Register callback for collection changes
-	err = col.Watch(context.Background(), nil, t.callback)
+	err = col.Watch(context.Background(), nil, t.callback, watchOpts...)
 	if err != nil {
 		return err
 	}

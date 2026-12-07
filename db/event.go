@@ -64,11 +64,13 @@ func NewEventLogger[K any, E any](col StoreCollection, timestamp *bson.Timestamp
 	return logger
 }
 
-func (l *EventLogger[K, E]) Start(ctx context.Context) error {
+// Start starts logging the collection's events. opts may register a
+// resync (WithResync) for when the logger's stream loses continuity.
+func (l *EventLogger[K, E]) Start(ctx context.Context, opts ...WatchOption) error {
 	var event Event[K, E]
 	eventType := reflect.TypeOf(event)
 
 	log.Printf("Starting event logger for collection with event type: %s", eventType)
 
-	return l.col.startEventLogger(ctx, eventType, l.ts)
+	return l.col.startEventLogger(ctx, eventType, l.ts, opts...)
 }
