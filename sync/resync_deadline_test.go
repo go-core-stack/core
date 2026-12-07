@@ -316,12 +316,8 @@ func (c *ownerGoneProviders) DeleteMany(ctx context.Context, filter any) (int64,
 // watch in Resyncing.
 func TestProviderResyncBoundsOwnerGoneDelete(t *testing.T) {
 	shortResyncReadTimeout(t, 50*time.Millisecond)
-	prev := ownerTable
-	ownerTable = &ownerTableType{col: &ownerReads{}}
-	t.Cleanup(func() { ownerTable = prev })
-
 	col := &ownerGoneProviders{owner: "gone-1"}
-	tbl := &ProviderTable{col: col, oTbl: &observerTable{providers: map[any]struct{}{}}}
+	tbl := &ProviderTable{col: col, owners: &ownerReads{}, oTbl: &observerTable{providers: map[any]struct{}{}}}
 	runHook(t, "ProviderTable.resync", 2*time.Second, tbl.resync)
 	if col.deletes != 1 {
 		t.Fatalf("deletes = %d, want 1: the owner-gone delete was not reached", col.deletes)
