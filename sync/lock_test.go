@@ -150,7 +150,10 @@ func Test_LockReleaseNotification(t *testing.T) {
 	}
 
 	ctrl := &lockReleaseController{}
-	err = tbl.RegisterLockRelease("test-lock-release", ctrl)
+	// LocateLockTable returns the table cached by an earlier run in this
+	// process, which keeps its registered reconcilers, so each run
+	// registers under its own name (go test -count=N)
+	err = tbl.RegisterLockRelease("test-lock-release-"+uuid.NewString(), ctrl)
 	if err != nil {
 		t.Errorf("failed to register controller: %s", err)
 		return
