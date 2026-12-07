@@ -462,7 +462,7 @@ type retryBounds struct {
 var refreshRetry = retryBounds{
 	minDelay:    time.Second,
 	maxDelay:    30 * time.Second,
-	readTimeout: 30 * time.Second,
+	readTimeout: 30 * time.Second, // sync's defaultResyncReadTimeout copies this; change both together
 }
 
 // pendingRefresh is a pending key's place in the retry order.
