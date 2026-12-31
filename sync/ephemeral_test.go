@@ -6,6 +6,7 @@ package sync
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"testing"
@@ -140,6 +141,79 @@ func Test_EphemeralCreateFindClose(t *testing.T) {
 	meta, err = tbl.Find(context.Background(), key)
 	if err != nil || meta == nil || *meta != (ephMeta{}) {
 		t.Errorf("find of entry without meta: got %+v, %v; want zero meta", meta, err)
+	}
+}
+
+// listed returns the meta Endpoint of every listed entry by key name
+func listed(t *testing.T, list []EphemeralRecord[ephKey, ephMeta], err error) map[string]string {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("failed to list entries: %s", err)
+	}
+	got := map[string]string{}
+	for _, e := range list {
+		if e.Key == nil || e.Meta == nil {
+			t.Fatalf("listed entry %+v has no key or no meta", e)
+		}
+		got[e.Key.Name] = e.Meta.Endpoint
+	}
+	return got
+}
+
+func Test_EphemeralList(t *testing.T) {
+	s := ephemeralTestStore(t, true)
+	name := ephemeralTableName()
+	tbl, err := LocateEphemeralTable[ephKey, ephMeta](s, name)
+	if err != nil {
+		t.Fatalf("failed to locate ephemeral table: %s", err)
+	}
+	r, err := OpenEphemeralTableReader[ephKey, ephMeta](s, name)
+	if err != nil {
+		t.Fatalf("failed to open reader: %s", err)
+	}
+
+	list, err := tbl.List(context.Background())
+	if got := listed(t, list, err); len(got) != 0 {
+		t.Errorf("list of an empty table: got %v, want none", got)
+	}
+	list, err = r.List(context.Background())
+	if got := listed(t, list, err); len(got) != 0 {
+		t.Errorf("reader list of an empty table: got %v, want none", got)
+	}
+
+	a, err := tbl.Create(context.Background(), &ephKey{Scope: "scope-1", Name: "a"}, &ephMeta{Endpoint: "10.0.0.1:9000"})
+	if err != nil {
+		t.Fatalf("failed to create entry a: %s", err)
+	}
+	b, err := tbl.Create(context.Background(), &ephKey{Scope: "scope-1", Name: "b"}, &ephMeta{Endpoint: "10.0.0.2:9000"})
+	if err != nil {
+		t.Fatalf("failed to create entry b: %s", err)
+	}
+	defer func() { _ = b.Close() }()
+	// an entry written with no meta lists with the zero value, as Find reads it
+	c, err := tbl.Create(context.Background(), &ephKey{Scope: "scope-1", Name: "c"}, nil)
+	if err != nil {
+		t.Fatalf("failed to create entry c: %s", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	want := map[string]string{"a": "10.0.0.1:9000", "b": "10.0.0.2:9000", "c": ""}
+	list, err = tbl.List(context.Background())
+	if got := listed(t, list, err); !maps.Equal(got, want) {
+		t.Errorf("table list: got %v, want %v", got, want)
+	}
+	list, err = r.List(context.Background())
+	if got := listed(t, list, err); !maps.Equal(got, want) {
+		t.Errorf("reader list: got %v, want %v", got, want)
+	}
+
+	if err := a.Close(); err != nil {
+		t.Fatalf("failed to close entry a: %s", err)
+	}
+	delete(want, "a")
+	list, err = r.List(context.Background())
+	if got := listed(t, list, err); !maps.Equal(got, want) {
+		t.Errorf("reader list after close: got %v, want %v", got, want)
 	}
 }
 
@@ -320,6 +394,10 @@ func Test_EphemeralReaderChild(t *testing.T) {
 	_, err = r.Find(context.Background(), &ephKey{Scope: "scope-1", Name: "missing"})
 	if !errors.IsNotFound(err) {
 		t.Fatalf("reader find of missing key: got %v, want NotFound", err)
+	}
+	list, err := r.List(context.Background())
+	if got := listed(t, list, err); got["present"] != "present" {
+		t.Fatalf("reader list: got %v; want the entry", got)
 	}
 	if ownerTable != nil {
 		t.Fatalf("opening a reader initialised owner infrastructure")

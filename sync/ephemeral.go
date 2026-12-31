@@ -24,6 +24,18 @@ type ephemeralData[M any] struct {
 	Meta       *M     `bson:"meta,omitempty"`
 }
 
+// EphemeralRecord is one entry of an ephemeral table as List returns it.
+type EphemeralRecord[K any, M any] struct {
+	Key  *K
+	Meta *M
+}
+
+// ephemeralListData is the part of a stored entry List decodes.
+type ephemeralListData[K any, M any] struct {
+	Key  *K `bson:"_id,omitempty"`
+	Meta *M `bson:"meta,omitempty"`
+}
+
 type ephemeralEntry[K any] struct {
 	key   *K
 	owner string
@@ -99,6 +111,13 @@ func (t *EphemeralTable[K, M]) Find(ctx context.Context, key *K) (*M, error) {
 	return findEphemeral[K, M](ctx, t.col, key)
 }
 
+// List returns every entry with its meta value; none is not an error. Each
+// call reads the whole collection, so its cost grows with the number of
+// entries: it suits a small table, such as one entry per live process.
+func (t *EphemeralTable[K, M]) List(ctx context.Context) ([]EphemeralRecord[K, M], error) {
+	return listEphemeral[K, M](ctx, t.col)
+}
+
 // EphemeralTableReader reads an ephemeral table without taking part in its
 // ownership: it writes no entries and runs no cleanup.
 type EphemeralTableReader[K any, M any] struct {
@@ -108,6 +127,13 @@ type EphemeralTableReader[K any, M any] struct {
 // Find returns the entry's meta value; NotFound if there is none.
 func (r *EphemeralTableReader[K, M]) Find(ctx context.Context, key *K) (*M, error) {
 	return findEphemeral[K, M](ctx, r.col, key)
+}
+
+// List returns every entry with its meta value; none is not an error. Each
+// call reads the whole collection, so its cost grows with the number of
+// entries: it suits a small table, such as one entry per live process.
+func (r *EphemeralTableReader[K, M]) List(ctx context.Context) ([]EphemeralRecord[K, M], error) {
+	return listEphemeral[K, M](ctx, r.col)
 }
 
 func findEphemeral[K any, M any](ctx context.Context, col db.StoreCollection, key *K) (*M, error) {
@@ -121,6 +147,24 @@ func findEphemeral[K any, M any](ctx context.Context, col db.StoreCollection, ke
 		return new(M), nil
 	}
 	return data.Meta, nil
+}
+
+func listEphemeral[K any, M any](ctx context.Context, col db.StoreCollection) ([]EphemeralRecord[K, M], error) {
+	var list []ephemeralListData[K, M]
+	err := col.FindMany(ctx, nil, &list)
+	if err != nil {
+		return nil, err
+	}
+	records := make([]EphemeralRecord[K, M], 0, len(list))
+	for _, e := range list {
+		meta := e.Meta
+		if meta == nil {
+			// written with no meta, read as Find reads it
+			meta = new(M)
+		}
+		records = append(records, EphemeralRecord[K, M]{Key: e.Key, Meta: meta})
+	}
+	return records, nil
 }
 
 // checkEphemeralKey refuses a key type the table's watch cannot decode: each
@@ -137,10 +181,10 @@ func checkEphemeralKey[K any]() error {
 	return nil
 }
 
-// OpenEphemeralTableReader opens the table for Find only. It needs no owner
-// table, so a process that writes no entries can read them. K must be a
-// struct type, as for LocateEphemeralTable, since no entry can be written
-// under any other.
+// OpenEphemeralTableReader opens the table for Find and List only. It needs
+// no owner table, so a process that writes no entries can read them. K must
+// be a struct type, as for LocateEphemeralTable, since no entry can be
+// written under any other.
 func OpenEphemeralTableReader[K any, M any](store db.Store, name string) (*EphemeralTableReader[K, M], error) {
 	if err := checkEphemeralKey[K](); err != nil {
 		return nil, err
