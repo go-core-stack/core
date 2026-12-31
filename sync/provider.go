@@ -99,6 +99,12 @@ func (t *ProviderTable) Callback(op string, wKey interface{}) {
 			// as before, a failed owner read leaves the providers in place
 			return
 		}
+		if t.ctx.Err() != nil {
+			// stopping: peers that still hold the table run the same
+			// cleanup (see ownedEntries.stopping)
+			log.Printf("provider-table: stopping, left %v to peers: %s", key, err)
+			return
+		}
 		log.Panicf("%s", err)
 	}
 }
@@ -202,6 +208,12 @@ func (t *ProviderTable) handleOwnerRelease(op string, wKey any) {
 	}}
 	_, err := t.col.DeleteMany(t.ctx, filter)
 	if err != nil && !errors.IsNotFound(err) {
+		if t.ctx.Err() != nil {
+			// stopping: peers that still hold the table run the same
+			// cleanup (see ownedEntries.stopping)
+			log.Printf("provider-table: stopping, left delete of providers for owner %s to peers: %s", key.Name, err)
+			return
+		}
 		log.Panicf("failed to perform delete of providers for owner %s, got error: %s", key.Name, err)
 	}
 }

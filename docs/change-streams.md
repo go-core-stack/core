@@ -59,6 +59,11 @@ process even though the stream itself would have resumed:
 - `ProviderTable.Callback` and `ProviderTable.handleOwnerRelease`
   (`sync/provider.go`): a failed provider count, read or delete.
 
+In all four, once the table's context has ended (the process is
+stopping, possibly before its graceful shutdown drains), a failure is
+logged and the cleanup is left to peers that still hold the table,
+instead of panicking (#197).
+
 Replacing them with a logged, retried failure is tracked in #137 (B,
 callbacks). The owner heartbeat's own panic on a failed `lastSeen` write
 (`sync/owner.go`) is tracked in #137 (A) and is not changed here either.

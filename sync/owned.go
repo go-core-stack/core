@@ -44,12 +44,13 @@ type ownedEntries struct {
 	// WithLockGapResync
 	noGapResync bool
 
-	// owners is the owner-table collection cleanupOrphans reads owners
-	// from; nil means the package's owner-table. Tests set it to a fake.
+	// owners is the owner-table collection cleanupOrphans and checkOwner
+	// read owners from; nil means the package's owner-table. Tests set it to
+	// a fake.
 	owners db.StoreCollection
 }
 
-// ownerCol is the owner-table collection cleanupOrphans reads owners from
+// ownerCol is the owner-table collection owner cleanup reads owners from
 func (o *ownedEntries) ownerCol() db.StoreCollection {
 	if o.owners != nil {
 		return o.owners
@@ -86,11 +87,25 @@ func releaseOwned(col db.StoreCollection, key any, owner string) error {
 	return err
 }
 
+// stopping reports whether the table's context has ended: this process is
+// leaving, and has cancelled its owner context, possibly before its own
+// graceful shutdown drains. A change event already buffered can still reach
+// a callback then. Peers that still hold the table run the same cleanup, so
+// a step this process can no longer complete is skipped, not a reason to
+// panic part way through its shutdown.
+func (o *ownedEntries) stopping() bool {
+	return o.ctx.Err() != nil
+}
+
 // handleOwnerRelease is the owner-table delete watch: the owner has gone, so
 // its entries go too.
 func (o *ownedEntries) handleOwnerRelease(op string, wKey any) {
 	key := wKey.(*ownerKey)
 	if err := o.deleteOwner(o.ctx, key.Name); err != nil {
+		if o.stopping() {
+			log.Printf("%s: stopping, left delete of %s for owner %s to peers: %s", o.prefix, o.kind, key.Name, err)
+			return
+		}
 		log.Panicf("failed to perform delete of %s for owner %s, got error: %s", o.kind, key.Name, err)
 	}
 }
@@ -105,6 +120,10 @@ func (o *ownedEntries) checkOwner(wKey any) {
 		if errors.IsNotFound(err) {
 			return
 		}
+		if o.stopping() {
+			log.Printf("%s: stopping, left owner check of %v to peers: %s", o.prefix, wKey, err)
+			return
+		}
 		log.Panicln(o.prefix+": failed to find entry corresponding to key", wKey)
 	}
 
@@ -112,9 +131,13 @@ func (o *ownedEntries) checkOwner(wKey any) {
 		Name: data.Owner,
 	}
 	oData := &ownerData{}
-	err = ownerTable.col.FindOne(context.Background(), oKey, oData)
+	err = o.ownerCol().FindOne(context.Background(), oKey, oData)
 	if err != nil && errors.IsNotFound(err) {
 		if err := o.deleteOwner(o.ctx, oKey.Name); err != nil {
+			if o.stopping() {
+				log.Printf("%s: stopping, left delete of %s for owner %s to peers: %s", o.prefix, o.kind, oKey.Name, err)
+				return
+			}
 			log.Panicf("failed to perform delete of %s for owner %s, got error: %s", o.kind, oKey.Name, err)
 		}
 	}
