@@ -6,6 +6,7 @@ package sync
 import (
 	"context"
 	"log"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -120,7 +121,8 @@ func (o *ownedEntries) checkOwner(wKey any) {
 }
 
 // cleanupOrphans scans all existing entries and deletes those whose owner no
-// longer exists in the owner-table. It runs once when a table is located, for
+// longer exists in the owner-table. It runs when a table is located
+// (cleanupOrphansAtStart, retried until it succeeds), for
 // entries left by a process that died and aged out before this one started
 // watching: no change event will fire for those. It runs again whenever a
 // watch of the table or of the owner-table lost continuity, as owner deletes
@@ -189,6 +191,42 @@ func (o *ownedEntries) cleanupOrphans(ctx context.Context) error {
 		}
 	}
 	return failed
+}
+
+// startupScanMinBackoff and startupScanMaxBackoff bound the wait between
+// attempts of a startup orphan scan that failed; tests shorten them.
+var (
+	startupScanMinBackoff = time.Second
+	startupScanMaxBackoff = 30 * time.Second
+)
+
+// cleanupOrphansAtStart runs the orphan scan a table runs when it is
+// located. Entries of owners already gone before the table's watches opened
+// get no change event, so this scan is the only thing that removes them
+// until a watch loses continuity. A failed scan is therefore retried in the
+// background, with backoff, until one succeeds or ctx, the table's context,
+// ends. Locating the table does not wait for the retries.
+func (o *ownedEntries) cleanupOrphansAtStart(ctx context.Context) {
+	if o.cleanupOrphans(ctx) == nil {
+		return
+	}
+	wait, maxWait := startupScanMinBackoff, startupScanMaxBackoff
+	go func() {
+		for attempt := 2; ; attempt++ {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if o.cleanupOrphans(ctx) == nil {
+				log.Printf("%s: startup orphan scan of %s succeeded at attempt %d", o.prefix, o.kind, attempt)
+				return
+			}
+			wait = min(2*wait, maxWait)
+		}
+	}()
 }
 
 // watchOwnerRelease subscribes to owner-table deletes, so an owner's entries
