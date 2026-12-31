@@ -218,8 +218,9 @@ func LocateLockTable[K any](store db.Store, name string, opts ...LockTableOption
 		// exist. This handles the case where a previous replica died
 		// and its owner entry was already aged out before we started
 		// watching change streams — no change event will fire for
-		// those stale locks, so we must clean them up eagerly.
-		_ = table.owned.cleanupOrphans(context.Background())
+		// those stale locks, so we must clean them up eagerly, retrying
+		// until a scan succeeds.
+		table.owned.cleanupOrphansAtStart(ctx)
 
 		lockTables[lockTableKey{store.Name(), name}] = table
 	} else {

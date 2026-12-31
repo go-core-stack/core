@@ -262,8 +262,9 @@ func LocateEphemeralTable[K any, M any](store db.Store, name string) (*Ephemeral
 	}
 
 	// entries of owners that were gone before this process started watching
-	// get no change event, so scan for them once
-	_ = table.owned.cleanupOrphans(context.Background())
+	// get no change event, so scan for them now, retrying until a scan
+	// succeeds
+	table.owned.cleanupOrphansAtStart(ctx)
 
 	lockTables[lockTableKey{store.Name(), name}] = table
 	return table, nil
