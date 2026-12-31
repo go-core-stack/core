@@ -142,6 +142,7 @@ value of type `M`.
 tbl, err := sync.LocateEphemeralTable[ConnKey, ConnInfo](store, "connections")
 entry, err := tbl.Create(ctx, key, &ConnInfo{...}) // AlreadyExists if the key exists
 info, err := tbl.Find(ctx, key)                    // NotFound if there is none
+all, err := tbl.List(ctx)                          // every entry's key and meta
 err = entry.Close()                                // deletes the entry
 ```
 
@@ -166,7 +167,16 @@ has since created under the same key.
 A process that only reads entries opens the table with
 `OpenEphemeralTableReader`. It needs no owner infrastructure (no
 `InitializeOwner`), sets up no watches and runs no cleanup; it has `Find`
-only.
+and `List` only.
+
+`List` returns every entry's key and meta, for a reader that cannot know the
+keys (each process writes one entry under an id of its own). It reads the
+whole collection on every call, so its cost grows with the number of
+entries; it suits a small table, such as one entry per running process. Like
+`Find`, it keeps returning an entry whose owner has gone until a process
+holding the table removes it, as described above. There is no filter, paging
+or cache, and a reader stays without a watch: to follow changes, call `List`
+again.
 
 ### Lock or ephemeral table
 
@@ -174,7 +184,7 @@ only.
 |---|---|
 | Hold a key exclusively, and let others wait for its release | `LockTable` with `RegisterLockRelease` |
 | Say it holds a key and publish a little data about it for others to read | `EphemeralTable` |
-| Read what other processes have published, without owning anything | `OpenEphemeralTableReader` |
+| Read what other processes have published, without owning anything | `OpenEphemeralTableReader` (`Find` by key, `List` for all) |
 
 The key type `K` must be a struct: the table's watch decodes each change
 event's key as a document, and a scalar key would end that watch with a
